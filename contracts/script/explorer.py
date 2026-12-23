@@ -722,8 +722,8 @@ class Explorer:
             if json.loads(entry)["tx"] in gone["l2"]:
                 self.db.execute("DELETE FROM contracts WHERE address = ?", (address,))
                 self.db.execute("DELETE FROM docs WHERE path = ?", (f"l2/sources/{address}",))
-        for h in gone["l1"]:
-            self.db.execute("DELETE FROM l1_tx_addresses WHERE hash = ?", (h,))
+        # In one pass: the table has no index by hash.
+        self.db.execute("DELETE FROM l1_tx_addresses WHERE hash IN (SELECT hash FROM l1_txs WHERE block >= ?)", (l1_block,))
         self.db.execute("DELETE FROM l1_txs WHERE block >= ?", (l1_block,))
         self.db.execute("DELETE FROM l2_txs WHERE block > ?", (number,))
         for (n,) in self.db.execute("SELECT number FROM blocks WHERE number > ?", (number,)).fetchall():
@@ -745,11 +745,13 @@ class Explorer:
                 self.db.execute(f"DELETE FROM {table} WHERE idx = ?", (idx,))
                 if any(k.endswith("Tx") for k in entry):
                     self.merge_message(table, idx, **entry)
-        for path, events in self.db.execute("SELECT path, json FROM docs WHERE path LIKE 'l1/events/%' OR path LIKE 'l2/events/%'").fetchall():
+        # GLOB finds the paths in the index. LIKE, which ignores case, would
+        # read every document, for minutes.
+        for path, events in self.db.execute("SELECT path, json FROM docs WHERE path GLOB 'l1/events/*' OR path GLOB 'l2/events/*'").fetchall():
             l1 = path.startswith("l1/")
             kept = [e for e in json.loads(events) if (e["block"] < l1_block if l1 else e["block"] <= number)]
             self.write(path, kept)
-        for path, account in self.db.execute("SELECT path, json FROM docs WHERE path LIKE 'l2/accounts/%'").fetchall():
+        for path, account in self.db.execute("SELECT path, json FROM docs WHERE path GLOB 'l2/accounts/*'").fetchall():
             account = json.loads(account)
             if account["block"] > number:
                 a = account["address"]
