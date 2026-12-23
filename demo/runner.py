@@ -168,10 +168,16 @@ def json_rpc(url: str, method: str, *params):
     return out["result"]
 
 
+# Writers of the same file share its .tmp, and a thread of an episode that
+# stopped can still write while the next one does.
+WRITING = threading.Lock()
+
+
 def write_json(path: str, value) -> None:
-    with open(path + ".tmp", "w") as f:
-        json.dump(value, f, indent=1)
-    os.replace(path + ".tmp", path)
+    with WRITING:
+        with open(path + ".tmp", "w") as f:
+            json.dump(value, f, indent=1)
+        os.replace(path + ".tmp", path)
 
 
 class Episode:
@@ -188,6 +194,7 @@ class Episode:
         self.scanned = -1
         self.scan_lock = threading.Lock()
         self.lock = threading.Lock()
+        self.stopped = False
         self.node = None
         self.follower = None
         self.operator = None
@@ -200,7 +207,9 @@ class Episode:
             self.session["events"].append({"type": kind, "title": title, "time": int(time.time()), **fields})
             # The site shows the latest ones, and the journal keeps them all.
             del self.session["events"][:-EVENTS_KEPT]
-            write_json(os.path.join(DATA, "session.json"), self.session)
+            # A claim can outlast its episode, and the file is the next one's.
+            if not self.stopped:
+                write_json(os.path.join(DATA, "session.json"), self.session)
         print(f"[episode {self.number}] {title}", flush=True)
 
     # Setup
@@ -266,8 +275,6 @@ class Episode:
         steps = session.get("step", -1) + 1
         self.event("resumed", "Resumed the rollup")
         self.start()
-        if steps > 3 and self.args.spamoor:
-            self.start_spamoor()
         return steps
 
     def start(self) -> None:
@@ -478,6 +485,8 @@ class Episode:
                 write_json(path, {**stored, **{k: v for k, v in entry.items() if k != "type"}})
                 p = entry["preconfirmation"]
                 with self.lock:
+                    if self.stopped:
+                        return
                     head = self.session.setdefault("head", {"preconfirmed": 0, "posted": 0})
                     waiting = self.session.setdefault("waiting", [])
                     if entry["type"] == "preconfirm":
@@ -500,6 +509,8 @@ class Episode:
                 print(f"[episode {self.number}] L2 block {n} is {'preconfirmed' if entry['type'] == 'preconfirm' else 'on L1'}", flush=True)
 
     def stop(self) -> None:
+        with self.lock:
+            self.stopped = True
         for process in (*self.spamoor, self.operator, self.follower, self.node):
             if process and process.poll() is None:
                 process.terminate()
@@ -739,6 +750,8 @@ class Episode:
                 # restarted, which starts with none known.
                 self.claimed |= self.claimed_on_l1(due)
                 for index in due:
+                    if self.node.poll() is not None:
+                        break  # the next episode claims the rest
                     if index not in self.claimed:
                         try:
                             self.claim(index, CLAIMER_KEY, "claimer")
@@ -759,14 +772,20 @@ class Episode:
         if self.follower.poll() is not None:
             self.event("restarted", "The follower stopped, and restarts")
             self.start_follower()
-        if any(p.poll() is not None for p in self.spamoor):
-            self.event("restarted", "Spamoor stopped, and restarts")
+        # Spamoor also starts here when the rollup resumes, so that failing to
+        # start it, as while the L2 node catches up, does not stop the rollup.
+        if self.args.spamoor and i > 3 and (not self.spamoor or any(p.poll() is not None for p in self.spamoor)):
+            if self.spamoor:
+                self.event("restarted", "Spamoor stopped, and restarts")
             for p in self.spamoor:
                 if p.poll() is None:
                     p.terminate()
                     p.wait(timeout=30)
             self.spamoor = []
-            self.start_spamoor()
+            try:
+                self.start_spamoor()
+            except Exception as e:  # the next step tries again
+                self.event("error", "Starting spamoor failed", message=str(e)[-400:])
         try:
             self.peer_l1_clients()
         except (OSError, RuntimeError) as e:
